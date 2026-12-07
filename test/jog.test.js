@@ -7,16 +7,17 @@ const createJog = require('../lib/jog');
 function setup(jogCfg, { guarded = false } = {}) {
     const sent = [];
     const spindle = [];
+    const refused = [];
     const ctx = {
         cfg: { cncjs: { controllerType: 'Grbl' }, jog: Object.assign({ translate: true, maxInFlight: 2, stallMs: 2000, echo: false, cancelSettleMs: 5 }, jogCfg) },
         health: { jog: { sent: 0, merged: 0, discarded: 0, stalls: 0, cancels: 0, inFlight: 0, held: false, lastAt: null } },
         log: () => {},
         cmd: { sendCommand: (...a) => { sent.push(a); return true; } },
         status: { noteSpindle: (...a) => spindle.push(a) },
-        jobGuard: { decide: () => ({ action: 'pass' }), apply: () => false, jobGuarded: () => guarded }
+        jobGuard: { decide: () => ({ action: 'pass' }), apply: () => false, jobGuarded: () => guarded, onRefused: (...a) => refused.push(a) }
     };
     const jog = createJog(ctx);
-    return { ctx, jog, sent, spindle, h: ctx.health.jog };
+    return { ctx, jog, sent, spindle, refused, h: ctx.health.jog };
 }
 const J = (axis, d, feed = 100) => '$J=G21G91' + axis + (d < 0 ? '' : '+') + d + 'F' + feed;
 const gcodes = (sent) => sent.filter((a) => a[0] === 'gcode').map((a) => a[1]);
@@ -75,13 +76,14 @@ test('other gcode sends the held jog first, to keep the order', () => {
 test('jogs are sent with {echo: false} unless jog.echo is on, and $X goes as unlock', () => {
     const quiet = setup();
     quiet.jog.sendGcodeLine(J('X', 1));
-    assert.deepStrictEqual(quiet.sent[0], ['gcode', J('X', 1), { echo: false }]);
+    assert.deepStrictEqual(quiet.sent[0].slice(0, 3), ['gcode', J('X', 1), { echo: false }]);
+    assert.strictEqual(typeof quiet.sent[0][3], 'function', 'the acknowledgement that reports a refusal by CNCjs');
     quiet.jog.sendGcodeLine('$X');
     assert.deepStrictEqual(quiet.sent[1], ['unlock']);
     quiet.jog.dispose();
     const loud = setup({ echo: true });
     loud.jog.sendGcodeLine(J('X', 1));
-    assert.deepStrictEqual(loud.sent[0], ['gcode', J('X', 1)]);
+    assert.deepStrictEqual(loud.sent[0].slice(0, 3), ['gcode', J('X', 1), {}]);
     loud.jog.dispose();
 });
 
@@ -142,5 +144,21 @@ test('an M3 or M5 that goes out is noted for the status, other gcode is not', ()
     jog.sendGcodeLine('G0 X1');
     jog.sendGcodeLine('M4 S100');
     assert.deepStrictEqual(spindle, [[false, 8000], [true, 8000]]);
+    jog.dispose();
+});
+
+test('a line that CNCjs refuses no longer counts as unanswered, and is reported', () => {
+    const { jog, sent, refused, h } = setup();
+    jog.sendGcodeLine(J('X', 1));
+    jog.sendGcodeLine(J('Y', 1));
+    assert.strictEqual(h.inFlight, 2);
+    const ack = sent[0][3];
+    ack(null); // an acknowledgement without an error changes nothing
+    assert.strictEqual(h.inFlight, 2);
+    assert.deepStrictEqual(refused, []);
+    const err = new Error('Refused command "gcode": a program is running');
+    ack(err);
+    assert.strictEqual(h.inFlight, 1);
+    assert.deepStrictEqual(refused, [[J('X', 1), err]]);
     jog.dispose();
 });

@@ -2,7 +2,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert');
-const { decide, spindleCommand, realtimeCommand, SPINDLE_STOP } = require('../lib/guard');
+const { decide, jobLock, spindleCommand, realtimeCommand, SPINDLE_STOP } = require('../lib/guard');
 
 const ctx = (o) => Object.assign({ enabled: true, workflow: 'paused', activeState: 'Hold', controllerType: 'Grbl', spindleStopped: false }, o);
 
@@ -91,4 +91,52 @@ test('! and ~ without a job, or when they would repeat, are the plain commands',
     assert.strictEqual(realtimeCommand('!', 'paused'), 'feedhold');     // already paused
     assert.strictEqual(realtimeCommand('~', 'running'), 'cyclestart');  // a hold without a pause
     assert.strictEqual(realtimeCommand('\x18', 'running'), 'reset');
+});
+
+const sender = (o) => Object.assign({ holdReason: { data: 'M6' }, sent: 40, received: 40 }, o);
+
+test('jobLock: idle is open; running, unknown and other states are locked', () => {
+    assert.strictEqual(jobLock({ workflow: 'idle' }).open, true);
+    assert.deepStrictEqual(jobLock({ workflow: 'running', activeState: 'Run' }), { open: false, toolChange: false, reason: 'a job is running' });
+    assert.strictEqual(jobLock({ workflow: null }).reason, 'the job state is not known yet');
+});
+
+test('jobLock: a pause stays locked unless it is an M6 tool change at rest', () => {
+    const base = { workflow: 'paused', activeState: 'Idle' };
+    assert.deepStrictEqual(jobLock(Object.assign({ sender: sender() }, base)), { open: true, toolChange: true, reason: null });
+    for (const s of [undefined, {}, sender({ holdReason: null }), sender({ holdReason: { data: 'M0' } }), sender({ holdReason: { data: 'M1' } }),
+        sender({ holdReason: { err: true } })]) {
+        const l = jobLock(Object.assign({ sender: s }, base));
+        assert.strictEqual(l.open, false, JSON.stringify(s));
+        assert.strictEqual(l.reason, 'a job is paused');
+    }
+});
+
+test('jobLock: an M6 pause stays locked while the machine is busy or lines are unanswered', () => {
+    for (const activeState of ['Hold', 'Run', 'Jog', 'Alarm', null]) {
+        const l = jobLock({ workflow: 'paused', activeState, sender: sender() });
+        assert.strictEqual(l.open, false, String(activeState));
+        assert.match(l.reason, /tool change/);
+    }
+    assert.strictEqual(jobLock({ workflow: 'paused', activeState: 'Idle', sender: sender({ sent: 41 }) }).open, false);
+    assert.strictEqual(jobLock({ workflow: 'paused', activeState: 'Idle', sender: sender({ sent: undefined }) }).open, false);
+});
+
+test('at an M6 pause at rest gcode passes, including M3 and M5 as gcode; elsewhere in a pause it does not', () => {
+    const tool = ctx({ activeState: 'Idle', sender: sender() });
+    for (const line of ['$J=G21G91X+1F100', 'G38.2Z-30F80', 'G92 Z0', 'M5', 'M3 S6000', '$X']) {
+        assert.deepStrictEqual(decide(line, tool), { action: 'pass' }, line);
+    }
+    // the same pause with the machine still moving: the old rules (nothing but the spindle toggle, and only in Hold)
+    assert.strictEqual(decide('G0 X1', ctx({ activeState: 'Run', sender: sender() })).action, 'drop');
+    assert.strictEqual(decide('M5', ctx({ activeState: 'Run', sender: sender() })).action, 'drop');
+    // an M0 pause at rest stays locked
+    assert.strictEqual(decide('G0 X1', ctx({ activeState: 'Idle', sender: sender({ holdReason: { data: 'M0' } }) })).action, 'drop');
+});
+
+test('while the pendant is resuming the job the spindle toggle is held back', () => {
+    const d = decide('M5', ctx({ resuming: true, spindleStopped: true }));
+    assert.strictEqual(d.action, 'drop');
+    assert.match(d.reason, /resumed/);
+    assert.strictEqual(decide('M5', ctx({ resuming: false })).action, 'realtime');
 });
