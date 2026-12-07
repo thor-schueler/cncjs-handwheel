@@ -506,11 +506,16 @@ The bridge therefore follows the CNCjs workflow state (`workflow:state`: `idle`,
 **The one exception is a tool change.** A job that is paused for an `M6` is open for gcode: that is what the pause is for
 (jog to the tool setter, probe, re-zero, change the tool). The bridge mirrors the rule of the CNCjs server (its client command
 policy) and opens the lock only when all of these hold: the workflow is `paused`, the pause reason from CNCjs
-(`sender:status`, `holdReason`) is `M6`, Grbl reports `Idle` and every line sent has been acknowledged. While the machine
-is still finishing moves, and for every other pause (the operator's pause, `M0`, `M1`, an error), the lock stays closed. An
+(`sender:status`, `holdReason`) is `M6`, Grbl reports `Idle` and every line sent has been acknowledged. For every other
+pause (the operator's pause, `M0`, `M1`, an error) the lock stays closed. While the machine is not at rest yet (it is
+finishing moves, or a jog is in progress: Grbl reports `Jog`, not `Idle`) the lock is *busy*: jogs from the wheel are held
+back, turns of the wheel add up, and they go out as one jog when Grbl is `Idle` again; other gcode is dropped. A jog that
+CNCjs refuses all the same at that moment is held and sent again after 0.1 s (for at most 3 s of refusals in a row). The
+wheel therefore moves the machine in steps at a tool change pause, one jog per `Idle` report, where it moves smoothly
+outside a job. An
 `M5` or `M3` at an open tool change pause goes out as plain gcode (Grbl is not in Hold, so the toggle would do nothing);
 CNCjs restores the spindle when the job is resumed. If CNCjs itself refuses a line (its job guard sees a moment the bridge
-has not heard of yet) the pendant gets `ERR:JOB_ACTIVE` as well and the widget log shows `[CNCjs refused it: ...]`. Both
+has not heard of yet) the pendant gets `ERR:JOB_ACTIVE` as well and the widget log shows `[CNCjs refused it]` (CNCjs' reason does not survive the trip: its `Error` arrives as an empty object; the CNCjs Console shows it), at most once a second. Both
 guards exist on purpose: with an older CNCjs that has no job guard the bridge's is the only one.
 
 **Resuming from the pendant.** `~` resumes the job through CNCjs (`gcode:resume`). A CNCjs with the spindle restore switches
@@ -518,8 +523,8 @@ a spindle stopped during the pause on again and waits for it to spin up before t
 pendant in that time would stop it again, so the bridge ignores `M5`/`M3` for the spindle from the moment it resumed until
 the machine leaves Hold (at most 30 s). A resume started in CNCjs itself is not known to the bridge.
 
-`/status` shows the workflow state under `cncjs.workflow`, the lock under `cncjs.jobLock` (`open`, `open (tool change)` or
-`locked`), the pause reason under `cncjs.holdReason` (`M6`, `M0`, ... or `null`) and the counters under `guard` (`dropped`,
+`/status` shows the workflow state under `cncjs.workflow`, the lock under `cncjs.jobLock` (`open`, `open (tool change)`,
+`busy (tool change)` or `locked`), the pause reason under `cncjs.holdReason` (`M6`, `M0`, ... or `null`) and the counters under `guard` (`dropped`,
 `spindle`, `refused`, `lastAgeMs`). At a tool change pause, `curl http://127.0.0.1:8001/status` shows whether CNCjs sends the
 reason the bridge relies on.
 `guard.duringJob: false` turns all this off. The byte is written through CNCjs (`write`); CNCjs sends a string, which a

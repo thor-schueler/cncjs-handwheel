@@ -4,7 +4,7 @@ const assert = require('node:assert');
 const createJog = require('../lib/jog');
 
 // A jog governor with its neighbours replaced by stubs: `sent` collects what would go to CNCjs.
-function setup(jogCfg, { guarded = false } = {}) {
+function setup(jogCfg, { guarded = false, busy = false, toolChange = false, decide } = {}) {
     const sent = [];
     const spindle = [];
     const refused = [];
@@ -14,10 +14,10 @@ function setup(jogCfg, { guarded = false } = {}) {
         log: () => {},
         cmd: { sendCommand: (...a) => { sent.push(a); return true; } },
         status: { noteSpindle: (...a) => spindle.push(a) },
-        jobGuard: { decide: () => ({ action: 'pass' }), apply: () => false, jobGuarded: () => guarded, onRefused: (...a) => refused.push(a) }
+        jobGuard: { decide: decide || (() => ({ action: 'pass' })), apply: () => false, jobGuarded: () => guarded, jobBusy: () => busy, lock: () => ({ toolChange }), onRefused: (...a) => refused.push(a) }
     };
     const jog = createJog(ctx);
-    return { ctx, jog, sent, spindle, refused, h: ctx.health.jog };
+    return { ctx, jog, sent, spindle, refused, h: ctx.health.jog, state: ctx.jobGuard };
 }
 const J = (axis, d, feed = 100) => '$J=G21G91' + axis + (d < 0 ? '' : '+') + d + 'F' + feed;
 const gcodes = (sent) => sent.filter((a) => a[0] === 'gcode').map((a) => a[1]);
@@ -160,5 +160,44 @@ test('a line that CNCjs refuses no longer counts as unanswered, and is reported'
     ack(err);
     assert.strictEqual(h.inFlight, 1);
     assert.deepStrictEqual(refused, [[J('X', 1), err]]);
+    jog.dispose();
+});
+
+test('at a tool change pause that is not at rest jogs are held and merged, and go out as one when the machine is at rest', () => {
+    const { ctx, jog, sent, h } = setup({ maxInFlight: 2 }, { guarded: true, busy: true, decide: () => ({ action: 'hold', reason: 'busy' }) });
+    jog.sendGcodeLine(J('X', 1));
+    jog.sendGcodeLine(J('X', 1));
+    jog.sendGcodeLine(J('X', 1));
+    assert.deepStrictEqual(gcodes(sent), [], 'nothing goes out while the machine is busy');
+    assert.strictEqual(h.held, true);
+    assert.strictEqual(h.merged, 2);
+    jog.release();
+    assert.deepStrictEqual(gcodes(sent), [], 'release() does not send while busy');
+    ctx.jobGuard.jobGuarded = () => false; // the machine is at rest
+    ctx.jobGuard.jobBusy = () => false;
+    jog.release();
+    assert.deepStrictEqual(gcodes(sent), ['$J=G21G91X+3F100'], 'the turns of the wheel add up, none is lost');
+    assert.strictEqual(h.held, false);
+    jog.dispose();
+});
+
+test('a jog that CNCjs refuses at a tool change pause is not lost: it is held and sent again after a short wait', () => {
+    const { jog, sent, refused, h } = setup({ maxInFlight: 2 }, { toolChange: true });
+    jog.sendGcodeLine(J('X', 1));
+    const ack = sent[0][3];
+    ack({}); // CNCjs' Error arrives as an empty object
+    assert.strictEqual(refused.length, 1);
+    assert.strictEqual(h.inFlight, 0);
+    assert.strictEqual(h.held, true, 'the refused jog is waiting again');
+    jog.release();
+    assert.strictEqual(gcodes(sent).length, 1, 'not sent again at once: CNCjs would only refuse it again');
+    jog.dispose();
+});
+
+test('a jog that CNCjs refuses outside a tool change pause is not held for another try', () => {
+    const { jog, sent, h } = setup({ maxInFlight: 2 }, { toolChange: false });
+    jog.sendGcodeLine(J('X', 1));
+    sent[0][3](new Error('Refused'));
+    assert.strictEqual(h.held, false);
     jog.dispose();
 });

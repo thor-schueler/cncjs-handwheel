@@ -13,7 +13,7 @@ test('the real-time spindle byte is sent with echo: false so the CNCjs Console d
         log: () => {},
         cmd: { cncReady: () => true, noteDropped() {}, answerCommand() {} },
         socket: { emit: (...a) => { emits.push(a); return true; } },
-        link: { send() {} }, status: { queueStatus() {}, noteSpindle: (...a) => noted.push(a), clearSpindle: () => noted.push(['clear']) }, pendantLog: { add() {} }, jog: { discardHeldJog() {} }
+        link: { send() {} }, status: { queueStatus() {}, noteSpindle: (...a) => noted.push(a), clearSpindle: () => noted.push(['clear']) }, pendantLog: { add() {} }, jog: { discardHeldJog() {}, release() {} }
     };
     const g = createJobGuard(ctx);
     g.setWorkflow('paused');
@@ -50,7 +50,7 @@ function setup(over = {}) {
         cmd: { cncReady: () => true, noteDropped() {}, answerCommand() {} },
         socket: { emit: (...a) => { emits.push(a); return true; } },
         link: { send: (l) => sent.push(l) }, status: { queueStatus() {}, noteSpindle() {}, clearSpindle() {} },
-        pendantLog: { add: (l) => warned.push(l) }, jog: { discardHeldJog: () => discarded.push(1) }
+        pendantLog: { add: (l) => warned.push(l) }, jog: { discardHeldJog: () => discarded.push(1), release() {} }
     };
     Object.assign(ctx, over);
     return { g: createJobGuard(ctx), ctx, emits, discarded, warned, sent };
@@ -132,4 +132,45 @@ test('a line CNCjs refuses is reported to the pendant and the widget log', () =>
     assert.strictEqual(ctx.health.guard.refused, 1);
     assert.match(warned[0], /^\[CNCjs refused it: a program is running/);
     assert.match(warned[0], /G0 X1$/);
+});
+
+test('a refusal without text (CNCjs\' Error arrives as {}) is reported without "[object Object]"', () => {
+    const { g, warned } = setup();
+    const w = console.warn; console.warn = () => {};
+    try { g.onRefused('$J=G21G91X+1F100', {}); } finally { console.warn = w; }
+    assert.strictEqual(warned[0], '[CNCjs refused it] $J=G21G91X+1F100');
+});
+
+test('refusals are reported to the widget log at most once a second', () => {
+    const { g, warned, sent, ctx } = setup();
+    const w = console.warn; console.warn = () => {};
+    try { for (let i = 0; i < 5; i++) g.onRefused('$J=G21G91X+1F100', {}); } finally { console.warn = w; }
+    assert.strictEqual(warned.length, 1);
+    assert.strictEqual(sent.length, 1);
+    assert.strictEqual(ctx.health.guard.refused, 5, 'all are counted');
+});
+
+test('at a tool change pause that is not at rest a jog is held back, other gcode is dropped, and the held jog survives', () => {
+    const { g, ctx, discarded } = setup();
+    g.setWorkflow('paused');
+    g.onSenderStatus({ holdReason: { data: 'M6' }, sent: 40, received: 40 });
+    const before = discarded.length;
+    ctx.store.controller.state.status.activeState = 'Jog';
+    g.onControllerState();
+    assert.strictEqual(ctx.health.cncjs.jobLock, 'busy (tool change)');
+    assert.strictEqual(g.jobGuarded(), true);
+    assert.strictEqual(g.jobBusy(), true);
+    assert.strictEqual(g.decide('$J=G21G91X+0.1F2000').action, 'hold');
+    assert.strictEqual(g.decide('G0 X1').action, 'drop');
+    assert.strictEqual(discarded.length, before, 'busy is not locked: the held jog stays');
+    ctx.store.controller.state.status.activeState = 'Idle';
+    g.onControllerState();
+    assert.strictEqual(g.jobBusy(), false);
+    assert.strictEqual(g.decide('$J=G21G91X+0.1F2000').action, 'pass');
+    // an operator pause is locked, not busy: a jog is dropped and a held one is thrown away
+    g.setWorkflow('running');
+    g.setWorkflow('paused');
+    g.onSenderStatus({ holdReason: { data: 'pause' }, sent: 40, received: 40 });
+    assert.strictEqual(g.decide('$J=G21G91X+0.1F2000').action, 'drop');
+    assert.ok(discarded.length > 0);
 });
