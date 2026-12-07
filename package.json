@@ -1,6 +1,6 @@
 {
   "name": "cncjs-handwheel",
-  "version": "1.1.4",
+  "version": "1.1.5",
   "description": "CNCjs pendant bridge for a serial (USB/Bluetooth) ESP32 CNC handwheel",
   "keywords": [
     "cncjs",
