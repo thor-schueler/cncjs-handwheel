@@ -4,7 +4,7 @@ const assert = require('node:assert');
 const createJog = require('../lib/jog');
 
 // A jog governor with its neighbours replaced by stubs: `sent` collects what would go to CNCjs.
-function setup(jogCfg, { guarded = false, busy = false, toolChange = false, decide } = {}) {
+function setup(jogCfg, { guarded = false, busy = false, jogging = false, toolChange = false, decide } = {}) {
     const sent = [];
     const spindle = [];
     const refused = [];
@@ -14,7 +14,7 @@ function setup(jogCfg, { guarded = false, busy = false, toolChange = false, deci
         log: () => {},
         cmd: { sendCommand: (...a) => { sent.push(a); return true; } },
         status: { noteSpindle: (...a) => spindle.push(a) },
-        jobGuard: { decide: decide || (() => ({ action: 'pass' })), apply: () => false, jobGuarded: () => guarded, jobBusy: () => busy, lock: () => ({ toolChange }), onRefused: (...a) => refused.push(a) }
+        jobGuard: { decide: decide || (() => ({ action: 'pass' })), apply: () => false, jobGuarded: () => guarded, jobBusy: () => busy, jobJogging: () => jogging, jobToolChange: () => toolChange, noteRetried: () => { ctx.retried = (ctx.retried || 0) + 1; }, onRefused: (...a) => refused.push(a) }
     };
     const jog = createJog(ctx);
     return { ctx, jog, sent, spindle, refused, h: ctx.health.jog, state: ctx.jobGuard };
@@ -182,11 +182,12 @@ test('at a tool change pause that is not at rest jogs are held and merged, and g
 });
 
 test('a jog that CNCjs refuses at a tool change pause is not lost: it is held and sent again after a short wait', () => {
-    const { jog, sent, refused, h } = setup({ maxInFlight: 2 }, { toolChange: true });
+    const { ctx, jog, sent, refused, h } = setup({ maxInFlight: 2 }, { toolChange: true });
     jog.sendGcodeLine(J('X', 1));
     const ack = sent[0][3];
-    ack({}); // CNCjs' Error arrives as an empty object
-    assert.strictEqual(refused.length, 1);
+    ack({ message: 'Refused command "gcode": a jog is in progress' });
+    assert.strictEqual(refused.length, 0, 'nobody is told: the jog is sent again');
+    assert.strictEqual(ctx.retried, 1);
     assert.strictEqual(h.inFlight, 0);
     assert.strictEqual(h.held, true, 'the refused jog is waiting again');
     jog.release();
@@ -200,4 +201,46 @@ test('a jog that CNCjs refuses outside a tool change pause is not held for anoth
     sent[0][3](new Error('Refused'));
     assert.strictEqual(h.held, false);
     jog.dispose();
+});
+
+test('at a tool change pause one jog is in flight at a time, further turns of the wheel are merged', () => {
+    const { jog, sent, h } = setup({ maxInFlight: 4 }, { toolChange: true });
+    jog.sendGcodeLine(J('X', 1));
+    jog.sendGcodeLine(J('X', 1));
+    jog.sendGcodeLine(J('X', 1));
+    assert.deepStrictEqual(gcodes(sent), [J('X', 1)], 'CNCjs takes one unanswered jog; the others wait');
+    assert.strictEqual(h.merged, 1);
+    jog.onControllerLine('ok');
+    assert.deepStrictEqual(gcodes(sent), [J('X', 1), '$J=G21G91X+2F100'], 'the reply frees the slot');
+    jog.dispose();
+});
+
+test('while a jog is in progress at a tool change pause the next jog goes out, nothing else', () => {
+    const { ctx, jog, sent, h } = setup({ maxInFlight: 4 }, { guarded: true, busy: true, jogging: true, toolChange: true });
+    jog.sendGcodeLine(J('X', 1));
+    assert.deepStrictEqual(gcodes(sent), [J('X', 1)], 'a jog in progress does not make the next one wait for Idle');
+    ctx.jobGuard.jobJogging = () => false; // now the machine is busy with something else: jogs wait
+    jog.onControllerLine('ok');
+    jog.sendGcodeLine(J('X', 1));
+    assert.strictEqual(gcodes(sent).length, 1);
+    assert.strictEqual(h.held, true);
+    jog.dispose();
+});
+
+test('a run of refusals longer than 3 s is a real refusal: it is reported and the jog is not held', () => {
+    const { ctx, jog, sent, refused, h } = setup({ maxInFlight: 2 }, { toolChange: true });
+    const realNow = Date.now;
+    let t = realNow();
+    Date.now = () => t;
+    try {
+        jog.sendGcodeLine(J('X', 1));
+        for (let i = 0; i < 6 && refused.length === 0; i++) {
+            sent[sent.length - 1][3]({});     // refused again, just under a second after the last time
+            t += 900;
+            jog.release();                    // the held jog goes out again
+        }
+        assert.ok(ctx.retried >= 3, 'retried silently at first');
+        assert.strictEqual(refused.length, 1, 'then reported');
+        assert.strictEqual(h.held, false, 'and not held any more');
+    } finally { Date.now = realNow; jog.dispose(); }
 });
