@@ -113,11 +113,16 @@ test('jobLock: a pause stays locked unless it is an M6 tool change at rest', () 
 });
 
 test('jobLock: an M6 pause stays locked while the machine is busy or lines are unanswered', () => {
-    for (const activeState of ['Hold', 'Run', 'Jog', 'Alarm', null]) {
+    for (const activeState of ['Hold', 'Run', 'Alarm', null]) {
         const l = jobLock({ workflow: 'paused', activeState, sender: sender() });
         assert.strictEqual(l.open, false, String(activeState));
+        assert.strictEqual(l.jogging, undefined, String(activeState));
         assert.match(l.reason, /tool change/);
     }
+    // a jog in progress is not at rest, but CNCjs takes further jogs then; with lines still unanswered it does not
+    const jogging = jobLock({ workflow: 'paused', activeState: 'Jog', sender: sender() });
+    assert.deepStrictEqual([jogging.open, jogging.busy, jogging.jogging, jogging.toolChange], [false, true, true, true]);
+    assert.strictEqual(jobLock({ workflow: 'paused', activeState: 'Jog', sender: sender({ sent: 41 }) }).jogging, undefined);
     assert.strictEqual(jobLock({ workflow: 'paused', activeState: 'Idle', sender: sender({ sent: 41 }) }).open, false);
     assert.strictEqual(jobLock({ workflow: 'paused', activeState: 'Idle', sender: sender({ sent: undefined }) }).open, false);
 });
@@ -130,6 +135,11 @@ test('at an M6 pause at rest gcode passes, including M3 and M5 as gcode; elsewhe
     // the same pause with the machine still moving: the old rules (nothing but the spindle toggle, and only in Hold)
     assert.strictEqual(decide('G0 X1', ctx({ activeState: 'Run', sender: sender() })).action, 'drop');
     assert.strictEqual(decide('M5', ctx({ activeState: 'Run', sender: sender() })).action, 'drop');
+    // a jog in progress: further jogs go, nothing else
+    const jogging = ctx({ activeState: 'Jog', sender: sender() });
+    assert.deepStrictEqual(decide('$J=G21G91X+1F100', jogging), { action: 'pass' });
+    assert.strictEqual(decide('G0 X1', jogging).action, 'drop');
+    assert.strictEqual(decide('G38.2Z-30F80', jogging).action, 'drop');
     // an M0 pause at rest stays locked
     assert.strictEqual(decide('G0 X1', ctx({ activeState: 'Idle', sender: sender({ holdReason: { data: 'M0' } }) })).action, 'drop');
 });

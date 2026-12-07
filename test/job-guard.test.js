@@ -155,12 +155,20 @@ test('at a tool change pause that is not at rest a jog is held back, other gcode
     g.setWorkflow('paused');
     g.onSenderStatus({ holdReason: { data: 'M6' }, sent: 40, received: 40 });
     const before = discarded.length;
-    ctx.store.controller.state.status.activeState = 'Jog';
+    ctx.store.controller.state.status.activeState = 'Run';
     g.onControllerState();
     assert.strictEqual(ctx.health.cncjs.jobLock, 'busy (tool change)');
     assert.strictEqual(g.jobGuarded(), true);
     assert.strictEqual(g.jobBusy(), true);
+    assert.strictEqual(g.jobJogging(), false);
+    assert.strictEqual(g.jobToolChange(), true);
     assert.strictEqual(g.decide('$J=G21G91X+0.1F2000').action, 'hold');
+    // a jog in progress: further jogs go out, other gcode is dropped
+    ctx.store.controller.state.status.activeState = 'Jog';
+    g.onControllerState();
+    assert.strictEqual(ctx.health.cncjs.jobLock, 'jogging (tool change)');
+    assert.strictEqual(g.jobJogging(), true);
+    assert.strictEqual(g.decide('$J=G21G91X+0.1F2000').action, 'pass');
     assert.strictEqual(g.decide('G0 X1').action, 'drop');
     assert.strictEqual(discarded.length, before, 'busy is not locked: the held jog stays');
     ctx.store.controller.state.status.activeState = 'Idle';

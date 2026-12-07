@@ -507,15 +507,17 @@ The bridge therefore follows the CNCjs workflow state (`workflow:state`: `idle`,
 (jog to the tool setter, probe, re-zero, change the tool). The bridge mirrors the rule of the CNCjs server (its client command
 policy) and opens the lock only when all of these hold: the workflow is `paused`, the pause reason from CNCjs
 (`sender:status`, `holdReason`) is `M6`, Grbl reports `Idle` and every line sent has been acknowledged. For every other
-pause (the operator's pause, `M0`, `M1`, an error) the lock stays closed. While the machine is not at rest yet (it is
-finishing moves, or a jog is in progress: Grbl reports `Jog`, not `Idle`) the lock is *busy*: jogs from the wheel are held
-back, turns of the wheel add up, and they go out as one jog when Grbl is `Idle` again; other gcode is dropped. A jog that
-CNCjs refuses all the same at that moment is held and sent again after 0.1 s (for at most 3 s of refusals in a row). The
-wheel therefore moves the machine in steps at a tool change pause, one jog per `Idle` report, where it moves smoothly
-outside a job. An
+pause (the operator's pause, `M0`, `M1`, an error) the lock stays closed. While the machine is not at rest yet the lock is *busy*:
+jogs from the wheel are held back, turns of the wheel add up, and they go out as one jog when the machine is at rest, and
+other gcode is dropped. A jog in progress (Grbl reports `Jog`, not `Idle`) is the exception: CNCjs then takes further jogs, but
+only one unanswered at a time and nothing else, so the bridge sends the next jog as soon as Grbl has answered the last one
+(about 10 to 40 ms) and merges what the wheel produced in between. At a tool change pause the jog governor therefore lets
+one jog be unanswered, whatever `jog.maxInFlight` says. A jog that CNCjs refuses all the same, because the answer came a
+moment too late, is held and sent again after 0.1 s without a word to the pendant or the widget log (`guard.retried` counts
+them); a run of refusals longer than 3 s is reported as a refusal. An
 `M5` or `M3` at an open tool change pause goes out as plain gcode (Grbl is not in Hold, so the toggle would do nothing);
 CNCjs restores the spindle when the job is resumed. If CNCjs itself refuses a line (its job guard sees a moment the bridge
-has not heard of yet) the pendant gets `ERR:JOB_ACTIVE` as well and the widget log shows `[CNCjs refused it]` (CNCjs' reason does not survive the trip: its `Error` arrives as an empty object; the CNCjs Console shows it), at most once a second. Both
+has not heard of yet) the pendant gets `ERR:JOB_ACTIVE` as well and the widget log shows `[CNCjs refused it: <reason>]` (the reason is CNCjs' own text; an older CNCjs sends an empty object, and the line then says only `[CNCjs refused it]`), at most once a second. Both
 guards exist on purpose: with an older CNCjs that has no job guard the bridge's is the only one.
 
 **Resuming from the pendant.** `~` resumes the job through CNCjs (`gcode:resume`). A CNCjs with the spindle restore switches
@@ -524,8 +526,8 @@ pendant in that time would stop it again, so the bridge ignores `M5`/`M3` for th
 the machine leaves Hold (at most 30 s). A resume started in CNCjs itself is not known to the bridge.
 
 `/status` shows the workflow state under `cncjs.workflow`, the lock under `cncjs.jobLock` (`open`, `open (tool change)`,
-`busy (tool change)` or `locked`), the pause reason under `cncjs.holdReason` (`M6`, `M0`, ... or `null`) and the counters under `guard` (`dropped`,
-`spindle`, `refused`, `lastAgeMs`). At a tool change pause, `curl http://127.0.0.1:8001/status` shows whether CNCjs sends the
+`busy (tool change)`, `jogging (tool change)` or `locked`), the pause reason under `cncjs.holdReason` (`M6`, `M0`, ... or `null`) and the counters under `guard` (`dropped`,
+`spindle`, `refused`, `retried`, `lastAgeMs`). At a tool change pause, `curl http://127.0.0.1:8001/status` shows whether CNCjs sends the
 reason the bridge relies on.
 `guard.duringJob: false` turns all this off. The byte is written through CNCjs (`write`); CNCjs sends a string, which a
 serial port encodes as UTF-8, so Grbl sees `0xC2 0x9E`. Grbl 1.1 ignores the extended-ASCII byte it does not know (`0xC2`) and
