@@ -4,7 +4,7 @@ const assert = require('node:assert');
 const createJog = require('../lib/jog');
 
 // A jog governor with its neighbours replaced by stubs: `sent` collects what would go to CNCjs.
-function setup(jogCfg, { guarded = false, busy = false, jogging = false, toolChange = false, decide } = {}) {
+function setup(jogCfg, { guarded = false, busy = false, jogging = false, toolChange = false, decide, workflow = 'idle' } = {}) {
     const sent = [];
     const spindle = [];
     const refused = [];
@@ -12,9 +12,9 @@ function setup(jogCfg, { guarded = false, busy = false, jogging = false, toolCha
         cfg: { cncjs: { controllerType: 'Grbl' }, jog: Object.assign({ translate: true, maxInFlight: 2, stallMs: 2000, echo: false, cancelSettleMs: 5 }, jogCfg) },
         health: { jog: { sent: 0, merged: 0, discarded: 0, stalls: 0, cancels: 0, inFlight: 0, held: false, lastAt: null } },
         log: () => {},
-        cmd: { sendCommand: (...a) => { sent.push(a); return true; } },
+        cmd: { sendCommand: (...a) => { sent.push(a); return true; }, cncReady: () => true },
         status: { noteSpindle: (...a) => spindle.push(a) },
-        jobGuard: { decide: decide || (() => ({ action: 'pass' })), apply: () => false, jobGuarded: () => guarded, jobBusy: () => busy, jobJogging: () => jogging, jobToolChange: () => toolChange, noteRetried: () => { ctx.retried = (ctx.retried || 0) + 1; }, onRefused: (...a) => refused.push(a) }
+        jobGuard: { workflow: () => workflow, decide: decide || (() => ({ action: 'pass' })), apply: () => false, jobGuarded: () => guarded, jobBusy: () => busy, jobJogging: () => jogging, jobToolChange: () => toolChange, noteRetried: () => { ctx.retried = (ctx.retried || 0) + 1; }, onRefused: (...a) => refused.push(a) }
     };
     const jog = createJog(ctx);
     return { ctx, jog, sent, spindle, refused, h: ctx.health.jog, state: ctx.jobGuard };
@@ -117,6 +117,20 @@ test('cancelJog discards the held jog, stops the feeder, then sends jogCancel af
     assert.deepStrictEqual(sent.slice(-1)[0], ['jogCancel']);
     assert.strictEqual(h.cancels, 1);
     jog.dispose();
+});
+
+test('during a job (running, paused or not known yet) cancelJog sends jogCancel only: feeder:stop would drop the tool change sequence', async () => {
+    for (const workflow of ['paused', 'running', null]) {
+        const { jog, sent, h } = setup({ maxInFlight: 4 }, { workflow, toolChange: true });
+        jog.sendGcodeLine(J('X', 1));
+        jog.sendGcodeLine(J('X', 2)); // held: one jog in flight at a tool change pause
+        assert.strictEqual(jog.cancelJog(), true, String(workflow));
+        assert.strictEqual(h.held, false);
+        assert.strictEqual(h.inFlight, 1, 'the jog in flight is still unanswered');
+        await new Promise((r) => setTimeout(r, 30));
+        assert.deepStrictEqual(sent.filter((a) => a[0] !== 'gcode').map((a) => a[0]), ['jogCancel'], String(workflow));
+        jog.dispose();
+    }
 });
 
 test('cancelJog is ignored for controllers other than Grbl', () => {
