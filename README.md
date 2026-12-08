@@ -540,7 +540,10 @@ it stops. Send the single byte `0x85` followed by a newline (or the text line `J
 
 1. discards a jog the governor is holding back,
 2. sends CNCjs `feeder:stop`, which empties CNCjs's own queue so no further jog line leaves for Grbl (Grbl's cancel flushes
-   only Grbl's planner; jogs still waiting in CNCjs would start again afterwards),
+   only Grbl's planner; jogs still waiting in CNCjs would start again afterwards). Not while a job is running or paused, or
+   when CNCjs has not said yet whether one is: at an `M6` pause the tool change sequence of CNCjs runs through that same
+   queue, and `feeder:stop` would throw the rest of it away (the move back, the spindle restart). The bridge's own jogs are
+   not queued there during a job (one is in flight at most), so the cancel is `jogCancel` alone,
 3. after `jog.cancelSettleMs` sends CNCjs `jogCancel`, which writes the realtime byte `0x85` to Grbl. Grbl acts on `0x85` the
    moment it arrives, ahead of lines still unparsed in its serial buffer, so the short wait lets those be parsed first;
    without it a long jog sent just before the cancel could start after it.
